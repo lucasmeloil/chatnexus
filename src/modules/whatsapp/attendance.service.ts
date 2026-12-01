@@ -221,11 +221,12 @@ export class AttendanceService {
             }
 
             if (!existing) {
-                // Create new attendance in WAITING status (Fila de espera)
+                // Create new attendance in WAITING status (Fila de espera) safely against concurrent arrivals
                 const id = `att_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
                 await prisma.$executeRawUnsafe(
                     `INSERT INTO \`ChatAttendance\` (id, sessionId, chatJid, status, createdAt, updatedAt)
-                     VALUES (?, ?, ?, 'WAITING', ?, ?)`,
+                     VALUES (?, ?, ?, 'WAITING', ?, ?)
+                     ON DUPLICATE KEY UPDATE updatedAt = VALUES(updatedAt)`,
                     id,
                     sessionId,
                     chatJid,

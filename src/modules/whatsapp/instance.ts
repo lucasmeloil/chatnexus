@@ -86,6 +86,7 @@ export class WhatsAppInstance {
         // Clean up previous socket if one exists to prevent ghost connections and listener leaks
         if (this.socket) {
             try {
+                this.socket.ws?.removeAllListeners("CB:status");
                 this.socket.ev.removeAllListeners("connection.update");
                 this.socket.ev.removeAllListeners("creds.update");
                 this.socket.end(undefined);
@@ -117,9 +118,9 @@ export class WhatsAppInstance {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: process.env.BAILEYS_LOG_LEVEL || "error" }) as any),
             },
-            browser: ["Ubuntu", "Chrome", "20.0.04"],
+            browser: ["Mac OS", "Desktop", "14.4.1"],
             markOnlineOnConnect: botConfig?.alwaysOnline ?? true,
-            syncFullHistory: false,
+            syncFullHistory: true,
             shouldSyncHistoryMessage: () => true,
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
@@ -146,6 +147,21 @@ export class WhatsAppInstance {
             }
         });
 
+        // CRITICAL FIX: Acknowledge top-level <status> stanzas from WhatsApp servers.
+        // Baileys 7.0.0-rc.9 does not register a CB:status handler, leaving status stanzas unacked.
+        // Without this ACK, WhatsApp stalls incoming message delivery and drops the stream every ~50 min
+        // with <stream:error><ack class="status" .../></stream:error> (code 500).
+        const currentSock = this.socket;
+        currentSock.ws.on("CB:status", async (node: any) => {
+            try {
+                if (typeof (currentSock as any).sendMessageAck === "function") {
+                    await (currentSock as any).sendMessageAck(node);
+                }
+            } catch (err) {
+                logger.warn("Instance", `Failed to ACK status stanza ${node?.attrs?.id || ""}:`, err);
+            }
+        });
+
         // Apply Anti-Spam Wrapper to sendMessage safely
         const originalSendMessage = this.socket.sendMessage.bind(this.socket);
         const sessionId = this.sessionId;
@@ -161,11 +177,11 @@ export class WhatsAppInstance {
             return originalSendMessage(jid, content, options);
         } as any;
 
+        // Bind Contact Sync first so LID<->Phone mappings and device contact names are ready
+        bindContactSync(this.socket, this.sessionId, this.io);
+
         // Bind Store for DB Sync
         bindSessionStore(this.socket, this.sessionId, this.io);
-
-        // Bind Contact Sync
-        bindContactSync(this.socket, this.sessionId);
 
         this.socket.ev.on("creds.update", saveCreds);
 
@@ -369,6 +385,7 @@ export class WhatsAppInstance {
         this.isStopped = true;
         if (this.socket) {
             try {
+                this.socket.ws?.removeAllListeners("CB:status");
                 this.socket.ev.removeAllListeners("connection.update");
                 this.socket.ev.removeAllListeners("creds.update");
                 this.socket.end(undefined);

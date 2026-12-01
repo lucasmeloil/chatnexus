@@ -64,10 +64,21 @@ export const bindSessionStore = (sock: WASocket, sessionId: string, io: Server |
                     if (isLidJid(jid)) {
                         if (altJid && !isLidJid(altJid)) {
                             effectiveJid = altJid;
-                        } else if (dbSessionId) {
+                        } else {
                             try {
-                                effectiveJid = await resolveToPhoneJid(jid, dbSessionId, altJid);
-                            } catch {}
+                                const mappedPn = await (sock as any).signalRepository?.lidMapping?.getPNForLID(jid);
+                                if (mappedPn && !isLidJid(mappedPn)) {
+                                    effectiveJid = mappedPn;
+                                } else if (dbSessionId) {
+                                    effectiveJid = await resolveToPhoneJid(jid, dbSessionId, altJid);
+                                }
+                            } catch {
+                                if (dbSessionId) {
+                                    try {
+                                        effectiveJid = await resolveToPhoneJid(jid, dbSessionId, altJid);
+                                    } catch {}
+                                }
+                            }
                         }
                     }
                     const finalJid = formatToBrazilPhoneJid(normalizeJid(effectiveJid));
@@ -207,6 +218,11 @@ export const bindSessionStore = (sock: WASocket, sessionId: string, io: Server |
                     if (count % 50 === 0) {
                         await new Promise((resolve) => setImmediate(resolve));
                     }
+                    // Progressive UI refresh during large full-history syncs
+                    if (count % 200 === 0) {
+                        io?.to(sessionId).emit('message.update');
+                        io?.emit('message.update');
+                    }
                 } catch (error) {
                     logger.error("Store", "Error saving historical message", error);
                 }
@@ -222,51 +238,8 @@ export const bindSessionStore = (sock: WASocket, sessionId: string, io: Server |
         logger.debug("Store", `Finished syncing messages`);
     });
 
-    // Handle Contacts Upsert
-    sock.ev.on('contacts.upsert', async (contacts) => {
-        // Ensure we have the database session ID
-        if (!dbSessionId) {
-            const session = await prisma.session.findUnique({ where: { sessionId }, select: { id: true } });
-            if (!session) return;
-            dbSessionId = session.id;
-        }
-
-        for (const c of contacts) {
-            try {
-                if (!c.id) continue;
-                await prisma.contact.upsert({
-                    where: { sessionId_jid: { sessionId: dbSessionId, jid: c.id } },
-                    create: {
-                        sessionId: dbSessionId,
-                        jid: c.id,
-                        // @ts-ignore
-                        lid: c.lid || undefined,
-                        name: c.name || c.notify || c.verifiedName,
-                        notify: c.notify,
-                        // @ts-ignore
-                        verifiedName: c.verifiedName,
-                        profilePic: c.imgUrl || undefined,
-                        data: c as any
-                    },
-                    update: {
-                        // @ts-ignore
-                        lid: c.lid || undefined,
-                        name: c.name || undefined,
-                        notify: c.notify || undefined,
-                        // @ts-ignore
-                        verifiedName: c.verifiedName || undefined,
-                        profilePic: c.imgUrl || undefined,
-                        data: c as any
-                    }
-                });
-
-                // Dispatch webhook for contact update
-                dispatchWebhook(sessionId, "contact.update", { jid: c.id, name: c.name, notify: c.notify });
-            } catch (e) {
-                logger.error("Store", "Error saving contact", e);
-            }
-        }
-    });
+    // Note: contacts.upsert, contacts.update and lid-mapping.update are handled centrally
+    // in src/modules/whatsapp/store/contacts.ts with canonical phone JID & LID resolution.
 
     // Handle Message Status Updates
     sock.ev.on('messages.update', async (updates) => {
@@ -657,10 +630,34 @@ async function processAndSaveMessage(
     // --- Normalize LID JIDs to @s.whatsapp.net and canonicalize Brazilian phone numbers ---
     let normalizedRemoteJid = remoteJid;
     if (isLidJid(remoteJid)) {
-        normalizedRemoteJid = await resolveToPhoneJid(remoteJid, dbSessionId, remoteJidAlt);
+        if (remoteJidAlt && !isLidJid(remoteJidAlt)) {
+            normalizedRemoteJid = remoteJidAlt;
+        } else {
+            let mappedPn: string | null = null;
+            try {
+                mappedPn = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID(remoteJid);
+            } catch {}
+            if (mappedPn && !isLidJid(mappedPn)) {
+                normalizedRemoteJid = mappedPn;
+            } else {
+                normalizedRemoteJid = await resolveToPhoneJid(remoteJid, dbSessionId, remoteJidAlt);
+            }
+        }
     }
     if (senderJid && isLidJid(senderJid)) {
-        senderJid = await resolveToPhoneJid(senderJid, dbSessionId, remoteJidAlt);
+        if (remoteJidAlt && !isLidJid(remoteJidAlt)) {
+            senderJid = remoteJidAlt;
+        } else {
+            let mappedSenderPn: string | null = null;
+            try {
+                mappedSenderPn = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID(senderJid);
+            } catch {}
+            if (mappedSenderPn && !isLidJid(mappedSenderPn)) {
+                senderJid = mappedSenderPn;
+            } else {
+                senderJid = await resolveToPhoneJid(senderJid, dbSessionId, remoteJidAlt);
+            }
+        }
     }
     normalizedRemoteJid = formatToBrazilPhoneJid(normalizeJid(normalizedRemoteJid));
     if (senderJid) {
@@ -889,6 +886,13 @@ async function processAndSaveMessage(
 
         return newMessage;
     } catch (e: any) {
+        // Handle concurrent upsert race condition (e.g., sendTextMessage + Baileys echo arriving simultaneously)
+        if (e?.code === "P2002") {
+            const existing = await prisma.message.findUnique({
+                where: { sessionId_keyId: { sessionId: dbSessionId, keyId } }
+            }).catch(() => null);
+            return existing;
+        }
         logger.error("Store", `Error saving message ${keyId}:`, e?.message || e);
         return null;
     }

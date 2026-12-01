@@ -497,6 +497,7 @@ export class ChatService {
                     select: { id: true }
                 });
                 if (dbSession) {
+                    const canonicalRemoteJid = formatToBrazilPhoneJid(normalizeJid(targetJid)) || targetJid;
                     const saved = await prisma.message.upsert({
                         where: {
                             sessionId_keyId: {
@@ -506,7 +507,7 @@ export class ChatService {
                         },
                         create: {
                             sessionId: dbSession.id,
-                            remoteJid: targetJid,
+                            remoteJid: canonicalRemoteJid,
                             fromMe: true,
                             keyId: sendResult.key.id,
                             type: (msgPayload.image ? "IMAGE" : msgPayload.video ? "VIDEO" : msgPayload.audio ? "AUDIO" : msgPayload.document ? "DOCUMENT" : msgPayload.sticker ? "STICKER" : "TEXT") as any,
@@ -521,10 +522,12 @@ export class ChatService {
 
                     const globalIo = (global as any).io || instance.io;
                     if (globalIo) {
-                        globalIo.to(sessionId).emit("message.update", [{
+                        const serialized = [{
                             ...saved,
                             timestamp: saved.timestamp.toISOString()
-                        }]);
+                        }];
+                        globalIo.to(sessionId).emit("message.update", serialized);
+                        globalIo.emit("message.update", serialized);
                     }
                 }
             } catch (err) {
@@ -661,6 +664,7 @@ export class ChatService {
                     select: { id: true }
                 });
                 if (dbSession) {
+                    const canonicalRemoteJid = formatToBrazilPhoneJid(normalizeJid(targetJid)) || targetJid;
                     const saved = await prisma.message.upsert({
                         where: {
                             sessionId_keyId: {
@@ -670,7 +674,7 @@ export class ChatService {
                         },
                         create: {
                             sessionId: dbSession.id,
-                            remoteJid: targetJid,
+                            remoteJid: canonicalRemoteJid,
                             fromMe: true,
                             keyId: sendResult.key.id,
                             type: (type === 'voice' ? 'AUDIO' : type.toUpperCase()) as any,
@@ -687,11 +691,13 @@ export class ChatService {
 
                     const globalIo = (global as any).io || instance.io;
                     if (globalIo) {
-                        globalIo.to(sessionId).emit("message.update", [{
+                        const serialized = [{
                             ...saved,
                             mediaUrl: fileUrl,
                             timestamp: saved.timestamp.toISOString()
-                        }]);
+                        }];
+                        globalIo.to(sessionId).emit("message.update", serialized);
+                        globalIo.emit("message.update", serialized);
                     }
                 }
             } catch (err) {
