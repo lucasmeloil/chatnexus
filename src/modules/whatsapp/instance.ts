@@ -1,9 +1,11 @@
 import makeWASocket, {
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     WASocket,
-    ConnectionState
+    ConnectionState,
+    WAVersion
 } from "@whiskeysockets/baileys";
 import { prisma } from "@/lib/prisma";
 import { usePrismaAuthState } from "./auth/usePrismaAuthState";
@@ -18,6 +20,38 @@ import { antispam } from "./antispam";
 import { logger } from "@/lib/logger";
 
 const MAX_RECONNECT_ATTEMPTS = 10;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+let cachedWaVersion: { version: WAVersion; fetchedAt: number } | null = null;
+
+async function resolveWhatsAppVersion(forceRefresh = false): Promise<WAVersion> {
+    const now = Date.now();
+    if (!forceRefresh && cachedWaVersion && (now - cachedWaVersion.fetchedAt) < WA_VERSION_CACHE_TTL_MS) {
+        return cachedWaVersion.version;
+    }
+
+    // Fetch live client_revision directly from WhatsApp Web (https://web.whatsapp.com/sw.js)
+    // Prevents HTTP 405 Connection Failure when Baileys' static version lags behind WhatsApp servers.
+    try {
+        const waWeb = await fetchLatestWaWebVersion();
+        if (waWeb.isLatest && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
+            cachedWaVersion = { version: waWeb.version, fetchedAt: now };
+            logger.info("Instance", `Resolved live WhatsApp Web version: ${waWeb.version.join(".")}`);
+            return waWeb.version;
+        }
+        logger.warn("Instance", `fetchLatestWaWebVersion returned non-latest (${waWeb.version?.join(".")}):`, waWeb.error);
+    } catch (err) {
+        logger.warn("Instance", "fetchLatestWaWebVersion failed, trying fallbacks:", err);
+    }
+
+    if (cachedWaVersion) {
+        logger.info("Instance", `Using cached WhatsApp Web version: ${cachedWaVersion.version.join(".")}`);
+        return cachedWaVersion.version;
+    }
+
+    const baileys = await fetchLatestBaileysVersion();
+    logger.warn("Instance", `Falling back to Baileys version: ${baileys.version.join(".")}`);
+    return baileys.version;
+}
 
 export class WhatsAppInstance {
     socket: WASocket | null = null;
@@ -46,7 +80,7 @@ export class WhatsAppInstance {
         return this.status === "CONNECTED" && !!this.socket;
     }
 
-    async init() {
+    async init(forceVersionRefresh = false) {
         this.isStopped = false;
 
         // Clean up previous socket if one exists to prevent ghost connections and listener leaks
@@ -73,7 +107,7 @@ export class WhatsAppInstance {
         const botConfig = (sessionData as any)?.botConfig;
 
         const { state, saveCreds } = await usePrismaAuthState(this.sessionId);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await resolveWhatsAppVersion(forceVersionRefresh);
 
         this.socket = makeWASocket({
             version,
@@ -228,11 +262,16 @@ export class WhatsAppInstance {
                         data: { status: "DISCONNECTED", qr: null }
                     }).catch(() => {});
 
+                    const isVersionRejected = code === 405;
+                    if (isVersionRejected) {
+                        cachedWaVersion = null;
+                    }
+
                     logger.warn("Instance",
                         `Session ${this.sessionId} disconnected (code: ${code}). Reconnecting (${this.reconnectCount}/${MAX_RECONNECT_ATTEMPTS})...`
                     );
                     setTimeout(() => {
-                        if (!this.isStopped) this.init();
+                        if (!this.isStopped) this.init(isVersionRejected);
                     }, 3000);
                 } else {
                     // Max retries exceeded — stop auto-reconnecting loop, but keep credentials safe!
