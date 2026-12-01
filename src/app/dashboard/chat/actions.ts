@@ -3,7 +3,7 @@
 import { prisma } from "@/lib/prisma";
 import { ChatService } from "@/modules/whatsapp/chat.service";
 import { getAuthenticatedUserForAction } from "@/lib/server-action-auth";
-import { canAccessSession } from "@/lib/api-auth";
+import { resolveEffectiveSession } from "@/lib/session-resolver";
 
 import { AttendanceService } from "@/modules/whatsapp/attendance.service";
 
@@ -16,63 +16,42 @@ export async function getChatsStatus(
     before?: string,
     search?: string
 ) {
-    if (!sessionId) return [];
+    try {
+        const user = await getAuthenticatedUserForAction();
+        if (!user) return [];
 
-    const user = await getAuthenticatedUserForAction();
-    if (!user) return [];
+        const session = await resolveEffectiveSession(sessionId, user.id, user.role, false);
+        if (!session) return [];
 
-    const canAccess = await canAccessSession(user.id, user.role, sessionId);
-    if (!canAccess) return [];
+        const effectiveSessionId = session.sessionId;
+        const rawChats = await ChatService.getChatsList(session.id, limit, before, search);
+        const attendancesMap = await AttendanceService.getAttendancesMap(effectiveSessionId);
 
-    // Resolve session by either sessionId string OR database cuid id
-    let session = await prisma.session.findFirst({
-        where: {
-            OR: [
-                { sessionId },
-                { id: sessionId }
-            ]
-        },
-        select: { id: true, sessionId: true }
-    });
-
-    if (!session) {
-        const fallbackSession = await prisma.session.findFirst({
-            where: user.role === "SUPERADMIN" ? {} : { userId: user.id },
-            orderBy: { createdAt: "desc" },
-            select: { id: true, sessionId: true }
+        return rawChats.map((chat: any) => {
+            const att = attendancesMap.get(chat.jid);
+            return {
+                ...chat,
+                unreadCount: att?.status === "CLOSED" ? 0 : (chat.unreadCount || 0),
+                attendance: att ? {
+                    id: att.id,
+                    status: att.status,
+                    assignedUserId: att.assignedUserId,
+                    assignedUserName: att.assignedUserName,
+                    departmentTag: att.departmentTag,
+                    closedAt: att.closedAt
+                } : {
+                    status: "WAITING",
+                    assignedUserId: null,
+                    assignedUserName: null,
+                    departmentTag: null,
+                    closedAt: null
+                }
+            };
         });
-        if (fallbackSession) {
-            session = fallbackSession;
-        } else {
-            return [];
-        }
+    } catch (error) {
+        console.error("[getChatsStatus] error:", error);
+        return [];
     }
-
-    const effectiveSessionId = session.sessionId;
-    const rawChats = await ChatService.getChatsList(session.id, limit, before, search);
-    const attendancesMap = await AttendanceService.getAttendancesMap(effectiveSessionId);
-
-    return rawChats.map((chat: any) => {
-        const att = attendancesMap.get(chat.jid);
-        return {
-            ...chat,
-            unreadCount: att?.status === "CLOSED" ? 0 : (chat.unreadCount || 0),
-            attendance: att ? {
-                id: att.id,
-                status: att.status,
-                assignedUserId: att.assignedUserId,
-                assignedUserName: att.assignedUserName,
-                departmentTag: att.departmentTag,
-                closedAt: att.closedAt
-            } : {
-                status: "WAITING",
-                assignedUserId: null,
-                assignedUserName: null,
-                departmentTag: null,
-                closedAt: null
-            }
-        };
-    });
 }
 
 // Fetch messages for a specific chat with cursor pagination
@@ -82,153 +61,146 @@ export async function getChatMessages(
     limit = 50,
     before?: string
 ) {
-    if (!sessionId || !jid) return { messages: [], hasMore: false };
+    if (!jid) return { messages: [], hasMore: false };
 
-    const user = await getAuthenticatedUserForAction();
-    if (!user) return { messages: [], hasMore: false };
+    try {
+        const user = await getAuthenticatedUserForAction();
+        if (!user) return { messages: [], hasMore: false };
 
-    const canAccess = await canAccessSession(user.id, user.role, sessionId);
-    if (!canAccess) return { messages: [], hasMore: false };
+        const session = await resolveEffectiveSession(sessionId, user.id, user.role, false);
+        if (!session) {
+            return { messages: [], hasMore: false };
+        }
 
-    let session = await prisma.session.findFirst({
-        where: {
-            OR: [
-                { sessionId },
-                { id: sessionId }
-            ]
-        },
-        select: { id: true, sessionId: true }
-    });
+        const effectiveSessionId = session.sessionId;
 
-    if (!session) {
+        // Attendant Isolation Security Check:
+        // Any user who is not a SUPERADMIN cannot view another attendant's in-progress conversation
+        if (user.role !== "SUPERADMIN") {
+            const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
+            if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
+                return {
+                    messages: [],
+                    hasMore: false,
+                    error: `Esta conversa está em atendimento por ${attendance.assignedUserName || "outro atendente"}.`
+                };
+            }
+        }
+
+        const { messages, hasMore } = await ChatService.getMessages(session.id, jid, limit, before);
+
+        return {
+            messages: messages.map((msg: any) => ({
+                ...msg,
+                timestamp: msg.timestamp instanceof Date
+                    ? msg.timestamp.toISOString()
+                    : String(msg.timestamp)
+            })),
+            hasMore
+        };
+    } catch (error) {
+        console.error("[getChatMessages] error:", error);
         return { messages: [], hasMore: false };
     }
-
-    const effectiveSessionId = session.sessionId;
-
-    // Attendant Isolation Security Check:
-    // Any user who is not a SUPERADMIN cannot view another attendant's in-progress conversation
-    if (user.role !== "SUPERADMIN") {
-        const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
-        if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
-            throw new Error(`Esta conversa está em atendimento por ${attendance.assignedUserName || "outro atendente"}.`);
-        }
-    }
-
-    const { messages, hasMore } = await ChatService.getMessages(session.id, jid, limit, before);
-
-    return {
-        messages: messages.map((msg: any) => ({
-            ...msg,
-            timestamp: msg.timestamp instanceof Date
-                ? msg.timestamp.toISOString()
-                : String(msg.timestamp)
-        })),
-        hasMore
-    };
 }
 
-// Send a basic text message
+// Send a basic text message — never throws raw errors so Next.js production never hides the message
 export async function sendChatMessage(sessionId: string, jid: string, text: string, quotedMessageId?: string) {
-    const user = await getAuthenticatedUserForAction();
-    if (!user) throw new Error("Unauthorized");
-
-    const canAccess = await canAccessSession(user.id, user.role, sessionId);
-    if (!canAccess) throw new Error("Forbidden");
-
-    const session = await prisma.session.findFirst({
-        where: {
-            OR: [
-                { sessionId },
-                { id: sessionId }
-            ]
-        },
-        select: { sessionId: true }
-    });
-    const effectiveSessionId = session?.sessionId || sessionId;
-
-    if (user.role !== "SUPERADMIN") {
-        const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
-        if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
-            throw new Error(`Você não tem permissão para enviar mensagens nesta conversa pois ela pertence a ${attendance.assignedUserName || "outro atendente"}.`);
-        }
-    }
-
-    // Auto-accept if conversation is WAITING
     try {
-        const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
-        if (!attendance || attendance.status === "WAITING") {
-            const updated = await AttendanceService.acceptAttendance(effectiveSessionId, jid, user.id, user.name || "Atendente");
-            const globalIo = (global as any).io;
-            if (globalIo) {
-                globalIo.emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
-                globalIo.to(effectiveSessionId).emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+        const user = await getAuthenticatedUserForAction();
+        if (!user) return { success: false, error: "Sessão de usuário expirada. Faça login novamente." };
+
+        const session = await resolveEffectiveSession(sessionId, user.id, user.role, true);
+        if (!session) {
+            return { success: false, error: "Nenhuma sessão do WhatsApp conectada no momento. Verifique em Sessões / QR Code." };
+        }
+
+        const effectiveSessionId = session.sessionId;
+
+        if (user.role !== "SUPERADMIN") {
+            const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
+            if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
+                return {
+                    success: false,
+                    error: `Você não tem permissão para enviar mensagens nesta conversa pois ela pertence a ${attendance.assignedUserName || "outro atendente"}.`
+                };
             }
         }
-    } catch (e) {
-        // non-fatal
-    }
 
-    try {
+        // Auto-accept if conversation is WAITING
+        try {
+            const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
+            if (!attendance || attendance.status === "WAITING") {
+                const updated = await AttendanceService.acceptAttendance(effectiveSessionId, jid, user.id, user.name || "Atendente");
+                const globalIo = (global as any).io;
+                if (globalIo) {
+                    globalIo.emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+                    globalIo.to(effectiveSessionId).emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+                }
+            }
+        } catch {
+            // non-fatal
+        }
+
         await ChatService.sendTextMessage(effectiveSessionId, jid, { text }, undefined, quotedMessageId);
-        return { success: true };
+        return { success: true, effectiveSessionId };
     } catch (error: any) {
-        throw new Error(`Failed to send message: ${error.message}`);
+        console.error("[sendChatMessage] error:", error);
+        return {
+            success: false,
+            error: error?.message || "Falha ao enviar mensagem pelo WhatsApp."
+        };
     }
 }
 
-// Upload and Send Media
+// Upload and Send Media — never throws raw errors in production
 export async function sendMediaMessage(formData: FormData) {
-    const user = await getAuthenticatedUserForAction();
-    if (!user) throw new Error("Unauthorized");
-
-    const sessionId = formData.get("sessionId") as string;
-    const jid = formData.get("jid") as string;
-    const file = formData.get("file") as File;
-    const type = formData.get("type") as string;
-    const caption = formData.get("caption") as string || "";
-
-    if (!sessionId || !jid || !file || !type) {
-        throw new Error("Missing required fields");
-    }
-
-    const canAccess = await canAccessSession(user.id, user.role, sessionId);
-    if (!canAccess) throw new Error("Forbidden");
-
-    const session = await prisma.session.findFirst({
-        where: {
-            OR: [
-                { sessionId },
-                { id: sessionId }
-            ]
-        },
-        select: { sessionId: true }
-    });
-    const effectiveSessionId = session?.sessionId || sessionId;
-
-    if (user.role !== "SUPERADMIN") {
-        const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
-        if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
-            throw new Error(`Você não tem permissão para enviar arquivos nesta conversa pois ela pertence a ${attendance.assignedUserName || "outro atendente"}.`);
-        }
-    }
-
-    // Auto-accept if conversation is WAITING
     try {
-        const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
-        if (!attendance || attendance.status === "WAITING") {
-            const updated = await AttendanceService.acceptAttendance(effectiveSessionId, jid, user.id, user.name || "Atendente");
-            const globalIo = (global as any).io;
-            if (globalIo) {
-                globalIo.emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
-                globalIo.to(effectiveSessionId).emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+        const user = await getAuthenticatedUserForAction();
+        if (!user) return { success: false, error: "Sessão de usuário expirada. Faça login novamente." };
+
+        const sessionId = formData.get("sessionId") as string;
+        const jid = formData.get("jid") as string;
+        const file = formData.get("file") as File;
+        const type = formData.get("type") as string;
+        const caption = (formData.get("caption") as string) || "";
+
+        if (!jid || !file || !type) {
+            return { success: false, error: "Dados obrigatórios ausentes para envio de mídia." };
+        }
+
+        const session = await resolveEffectiveSession(sessionId, user.id, user.role, true);
+        if (!session) {
+            return { success: false, error: "Nenhuma sessão do WhatsApp conectada no momento." };
+        }
+
+        const effectiveSessionId = session.sessionId;
+
+        if (user.role !== "SUPERADMIN") {
+            const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
+            if (attendance && attendance.status === "IN_PROGRESS" && attendance.assignedUserId && attendance.assignedUserId !== user.id) {
+                return {
+                    success: false,
+                    error: `Você não tem permissão para enviar arquivos nesta conversa pois ela pertence a ${attendance.assignedUserName || "outro atendente"}.`
+                };
             }
         }
-    } catch (e) {
-        // non-fatal
-    }
 
-    try {
+        // Auto-accept if conversation is WAITING
+        try {
+            const attendance = await AttendanceService.getAttendance(effectiveSessionId, jid);
+            if (!attendance || attendance.status === "WAITING") {
+                const updated = await AttendanceService.acceptAttendance(effectiveSessionId, jid, user.id, user.name || "Atendente");
+                const globalIo = (global as any).io;
+                if (globalIo) {
+                    globalIo.emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+                    globalIo.to(effectiveSessionId).emit("attendance.update", { sessionId: effectiveSessionId, jid, action: "accept", data: updated });
+                }
+            }
+        } catch {
+            // non-fatal
+        }
+
         const buffer = Buffer.from(await file.arrayBuffer());
 
         await ChatService.sendMediaMessage(
@@ -241,21 +213,29 @@ export async function sendMediaMessage(formData: FormData) {
             caption
         );
 
-        return { success: true };
+        return { success: true, effectiveSessionId };
     } catch (error: any) {
-        console.error("Media send error:", error);
-        throw new Error(`Failed to send media: ${error.message}`);
+        console.error("[sendMediaMessage] error:", error);
+        return {
+            success: false,
+            error: error?.message || "Falha ao enviar mídia pelo WhatsApp."
+        };
     }
 }
 
 // Request past message history for a specific chat directly from the mobile device
 export async function syncChatHistoryFromDevice(sessionId: string, jid: string, count = 50) {
-    const user = await getAuthenticatedUserForAction();
-    if (!user) throw new Error("Unauthorized");
+    try {
+        const user = await getAuthenticatedUserForAction();
+        if (!user) return { success: false, error: "Não autorizado." };
 
-    const canAccess = await canAccessSession(user.id, user.role, sessionId);
-    if (!canAccess) throw new Error("Forbidden");
+        const session = await resolveEffectiveSession(sessionId, user.id, user.role, true);
+        if (!session) return { success: false, error: "Nenhuma sessão do WhatsApp conectada." };
 
-    return await ChatService.syncHistoryFromDevice(sessionId, jid, count);
+        return await ChatService.syncHistoryFromDevice(session.sessionId, jid, count);
+    } catch (error: any) {
+        console.error("[syncChatHistoryFromDevice] error:", error);
+        return { success: false, error: error?.message || "Falha ao sincronizar histórico." };
+    }
 }
 

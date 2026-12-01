@@ -195,47 +195,159 @@ export const bindSessionStore = (sock: WASocket, sessionId: string, io: Server |
         }
     });
 
+    // Serialized queue so multiple concurrent messaging-history.set chunks NEVER exhaust the DB pool
+    let historySyncChain: Promise<void> = Promise.resolve();
+
     // Handle Message History Sync (when connecting for the first time or syncing)
-    sock.ev.on('messaging-history.set', async ({ messages, chats, contacts, isLatest }) => {
-        logger.info("Store", `History sync: ${messages?.length || 0} messages, ${chats?.length || 0} chats, ${contacts?.length || 0} contacts, latest: ${isLatest}`);
+    sock.ev.on('messaging-history.set', ({ messages, chats, contacts, isLatest }) => {
+        logger.info("Store", `History sync queued: ${messages?.length || 0} messages, ${chats?.length || 0} chats, ${contacts?.length || 0} contacts, latest: ${isLatest}`);
 
-        const currentDbSessionId = await getDbSessionId();
-        if (!currentDbSessionId) {
-            logger.warn("Store", `Skipping history sync: DB session not found for ${sessionId}`);
-            return;
-        }
+        if (!messages || messages.length === 0) return;
 
-        // Save historical messages without choking event loop or downloading expired media
-        if (messages && messages.length > 0) {
-            logger.info("Store", `Syncing ${messages.length} historical messages...`);
-            let count = 0;
-            for (const msg of messages) {
-                try {
-                    // triggerWebhook = false: skips media download, skips attendance queue, skips tag routing
-                    await processAndSaveMessage(msg, currentDbSessionId, sessionId, false, sock, undefined, io);
-                    count++;
-                    // Yield event loop every 50 messages so Baileys connection keep-alives and pings are never blocked
-                    if (count % 50 === 0) {
-                        await new Promise((resolve) => setImmediate(resolve));
+        historySyncChain = historySyncChain.then(async () => {
+            const currentDbSessionId = await getDbSessionId();
+            if (!currentDbSessionId) {
+                logger.warn("Store", `Skipping history sync: DB session not found for ${sessionId}`);
+                return;
+            }
+
+            logger.info("Store", `Bulk-syncing ${messages.length} historical messages (serialized)...`);
+
+            // Build in-memory LID -> Phone map in 1 query (prevents N+1 DB lookups during 30k-message syncs)
+            const lidMap = new Map<string, string>();
+            try {
+                const existingLidContacts = await prisma.contact.findMany({
+                    where: { sessionId: currentDbSessionId },
+                    select: { jid: true, lid: true, remoteJidAlt: true }
+                });
+                for (const c of existingLidContacts) {
+                    const phone = c.remoteJidAlt && !isLidJid(c.remoteJidAlt)
+                        ? c.remoteJidAlt
+                        : (!isLidJid(c.jid) ? c.jid : null);
+                    if (phone) {
+                        if (isLidJid(c.jid)) lidMap.set(c.jid, phone);
+                        if (c.lid && isLidJid(c.lid)) lidMap.set(c.lid, phone);
                     }
-                    // Progressive UI refresh during large full-history syncs
-                    if (count % 200 === 0) {
-                        io?.to(sessionId).emit('message.update');
-                        io?.emit('message.update');
+                }
+            } catch {}
+
+            if (contacts) {
+                for (const c of contacts as any[]) {
+                    if (c.id && isLidJid(c.id) && c.phoneNumber && !isLidJid(c.phoneNumber)) {
+                        lidMap.set(c.id, c.phoneNumber);
+                    } else if (c.lid && isLidJid(c.lid) && c.id && !isLidJid(c.id)) {
+                        lidMap.set(c.lid, c.id);
                     }
-                } catch (error) {
-                    logger.error("Store", "Error saving historical message", error);
                 }
             }
-            logger.success("Store", `Finished syncing ${messages.length} historical messages`);
-            // Notify active chat windows and chat list to display newly pulled history
+
+            const parseTimestamp = (ts: any): Date => {
+                if (!ts) return new Date();
+                if (typeof ts === 'number') return new Date(ts * 1000);
+                if (typeof ts === 'string') {
+                    const n = Number(ts);
+                    if (!isNaN(n)) return new Date(n * 1000);
+                }
+                if (typeof ts?.toNumber === 'function') return new Date(ts.toNumber() * 1000);
+                if (typeof ts?.low === 'number') return new Date(ts.low * 1000);
+                const n = Number(ts);
+                return !isNaN(n) ? new Date(n * 1000) : new Date();
+            };
+
+            const technicalKeys = new Set([
+                'protocolMessage', 'senderKeyDistributionMessage', 'reactionMessage',
+                'keepInChatMessage', 'messageContextInfo', 'deviceSentMessage',
+                'deviceListMetadata', 'bcallMessage', 'callLogRecordMessage', 'keyExpiration'
+            ]);
+
+            const rowsToInsert: any[] = [];
+            for (const msg of messages) {
+                const keyId = msg.key?.id;
+                const remoteJid = msg.key?.remoteJid;
+                if (!keyId || !remoteJid || !msg.message) continue;
+                if (remoteJid.includes('@newsletter') || remoteJid.includes('status@broadcast') || remoteJid.includes('@broadcast')) continue;
+
+                const messageKeys = Object.keys(msg.message);
+                if (messageKeys.every(k => technicalKeys.has(k))) continue;
+
+                const messageContent = normalizeMessageContent(msg.message);
+                let text = "";
+                let messageType = "TEXT";
+
+                if (messageContent?.conversation) text = messageContent.conversation;
+                else if (messageContent?.extendedTextMessage?.text) text = messageContent.extendedTextMessage.text;
+                else if (messageContent?.imageMessage) { messageType = "IMAGE"; text = messageContent.imageMessage.caption || ""; }
+                else if (messageContent?.videoMessage) { messageType = "VIDEO"; text = messageContent.videoMessage.caption || ""; }
+                else if (messageContent?.audioMessage) { messageType = "AUDIO"; }
+                else if (messageContent?.documentMessage) { messageType = "DOCUMENT"; text = messageContent.documentMessage.fileName || ""; }
+                else if (messageContent?.stickerMessage) { messageType = "STICKER"; }
+                else if (messageContent?.locationMessage) { messageType = "LOCATION"; text = `${messageContent.locationMessage.degreesLatitude},${messageContent.locationMessage.degreesLongitude}`; }
+                else if (messageContent?.contactMessage) { messageType = "CONTACT"; text = messageContent.contactMessage.displayName || ""; }
+                else if (messageContent?.buttonsResponseMessage?.selectedDisplayText) text = messageContent.buttonsResponseMessage.selectedDisplayText;
+                else if (messageContent?.templateButtonReplyMessage?.selectedDisplayText) text = messageContent.templateButtonReplyMessage.selectedDisplayText;
+                else if (messageContent?.listResponseMessage?.title) text = messageContent.listResponseMessage.title;
+
+                const hasText = Boolean(text && text.trim().length > 0);
+                const isMedia = ['IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER'].includes(messageType);
+                const isSpecial = ['LOCATION', 'CONTACT'].includes(messageType) && hasText;
+                if (!hasText && !isMedia && !isSpecial) continue;
+
+                const fromMe = Boolean(msg.key.fromMe);
+                const isGroup = remoteJid.endsWith("@g.us");
+                const remoteJidAlt = msg.key.remoteJidAlt;
+                let effectiveRemote = remoteJid;
+                if (isLidJid(effectiveRemote)) {
+                    if (remoteJidAlt && !isLidJid(remoteJidAlt)) effectiveRemote = remoteJidAlt;
+                    else if (lidMap.has(effectiveRemote)) effectiveRemote = lidMap.get(effectiveRemote)!;
+                }
+                const finalRemoteJid = formatToBrazilPhoneJid(normalizeJid(effectiveRemote));
+
+                let senderJid = fromMe ? undefined : (isGroup ? (msg.key.participant || msg.participant || undefined) : effectiveRemote);
+                if (senderJid && isLidJid(senderJid)) {
+                    if (remoteJidAlt && !isLidJid(remoteJidAlt)) senderJid = remoteJidAlt;
+                    else if (lidMap.has(senderJid)) senderJid = lidMap.get(senderJid)!;
+                }
+                if (senderJid) senderJid = formatToBrazilPhoneJid(normalizeJid(senderJid));
+
+                rowsToInsert.push({
+                    sessionId: currentDbSessionId,
+                    remoteJid: finalRemoteJid,
+                    senderJid: senderJid || null,
+                    fromMe,
+                    keyId,
+                    pushName: msg.pushName || null,
+                    type: messageType as any,
+                    content: text,
+                    mediaUrl: null,
+                    status: fromMe ? "SENT" : "READ",
+                    timestamp: parseTimestamp(msg.messageTimestamp),
+                    quoteId: null
+                });
+            }
+
+            const BATCH_SIZE = 150;
+            let insertedTotal = 0;
+            for (let i = 0; i < rowsToInsert.length; i += BATCH_SIZE) {
+                const batch = rowsToInsert.slice(i, i + BATCH_SIZE);
+                try {
+                    const res = await prisma.message.createMany({
+                        data: batch,
+                        skipDuplicates: true
+                    });
+                    insertedTotal += res.count;
+                } catch (err) {
+                    logger.warn("Store", `Bulk history batch failed (${batch.length} msgs), skipping batch:`, err);
+                }
+                // Brief breather between batches so live messages, sends & UI queries always have pool capacity
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+
+            logger.success("Store", `Finished bulk-syncing ${insertedTotal}/${rowsToInsert.length} historical messages`);
             io?.to(sessionId).emit('message.update');
             io?.emit('message.update');
-        }
-
-        // Note: Contacts and Chats are synced by src/modules/whatsapp/store/contacts.ts
-        // We only handle messages here to avoid P2002 Unique Constraint Race Conditions.
-        logger.debug("Store", `Finished syncing messages`);
+        }).catch((err) => {
+            logger.error("Store", "Error in serialized history sync queue:", err);
+        });
     });
 
     // Note: contacts.upsert, contacts.update and lid-mapping.update are handled centrally

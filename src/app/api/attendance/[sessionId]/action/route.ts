@@ -1,23 +1,24 @@
 import { NextResponse, NextRequest } from "next/server";
-import { getAuthenticatedUser, canAccessSession } from "@/lib/api-auth";
+import { getAuthenticatedUser } from "@/lib/api-auth";
+import { resolveEffectiveSession } from "@/lib/session-resolver";
 import { AttendanceService } from "@/modules/whatsapp/attendance.service";
-import { prisma } from "@/lib/prisma";
 
 export async function POST(
     request: NextRequest,
     { params }: { params: Promise<{ sessionId: string }> }
 ) {
     try {
-        const { sessionId } = await params;
+        const { sessionId: rawSessionId } = await params;
         const user = await getAuthenticatedUser(request);
         if (!user) {
             return NextResponse.json({ status: false, message: "Unauthorized" }, { status: 401 });
         }
 
-        const canAccess = await canAccessSession(user.id, user.role, sessionId);
-        if (!canAccess) {
-            return NextResponse.json({ status: false, message: "Forbidden" }, { status: 403 });
+        const resolved = await resolveEffectiveSession(rawSessionId, user.id, user.role, false);
+        if (!resolved) {
+            return NextResponse.json({ status: false, message: "Forbidden - Cannot access session" }, { status: 403 });
         }
+        const sessionId = resolved.sessionId;
 
         const body = await request.json();
         const { action, jid, targetUserId, targetUserName, departmentTag } = body;

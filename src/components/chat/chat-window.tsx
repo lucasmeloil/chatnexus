@@ -1011,7 +1011,11 @@ export function ChatWindow({ sessionId, jid, name, initialAttendance, onBack }: 
             messageToSend = `*${activeName}*\n${messageToSend}`;
         }
         try {
-            await sendChatMessage(sessionId, jid, messageToSend, replyingTo?.keyId);
+            const res = await sendChatMessage(sessionId, jid, messageToSend, replyingTo?.keyId);
+            if (res && res.success === false) {
+                toast.error(res.error || "Falha ao enviar mensagem");
+                return;
+            }
             setInput("");
             setReplyingTo(null);
             setTimeout(() => fetchMessages(), 800);

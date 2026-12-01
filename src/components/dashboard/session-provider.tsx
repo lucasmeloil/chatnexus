@@ -43,12 +43,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
                 if (Array.isArray(data)) {
                     setSessions(data);
 
-                    // Sync with cookie
+                    // Sync with cookie, auto-switching to a CONNECTED session if cookie is stale/deleted or disconnected
                     const cookieId = getCookie("sessionId");
-                    if (cookieId && data.find((s: Session) => s.sessionId === cookieId)) {
-                        setSessionIdState(cookieId);
+                    const cookieSession = cookieId ? data.find((s: Session) => s.sessionId === cookieId) : undefined;
+                    const connectedSession = data.find((s: Session) => s.status === "CONNECTED");
+
+                    if (cookieSession && (cookieSession.status === "CONNECTED" || !connectedSession)) {
+                        setSessionIdState(cookieSession.sessionId);
+                    } else if (connectedSession) {
+                        setSessionIdState(connectedSession.sessionId);
+                        setCookie("sessionId", connectedSession.sessionId);
                     } else if (data.length > 0) {
-                        // Default to first
                         const first = data[0].sessionId;
                         setSessionIdState(first);
                         setCookie("sessionId", first);
@@ -66,6 +71,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
     useEffect(() => {
         fetchSessions();
+        const onFocus = () => fetchSessions();
+        const onSessionsChanged = () => fetchSessions();
+        window.addEventListener("focus", onFocus);
+        window.addEventListener("nexus:sessions-changed", onSessionsChanged);
+        return () => {
+            window.removeEventListener("focus", onFocus);
+            window.removeEventListener("nexus:sessions-changed", onSessionsChanged);
+        };
     }, []);
 
     const setSessionId = (id: string) => {

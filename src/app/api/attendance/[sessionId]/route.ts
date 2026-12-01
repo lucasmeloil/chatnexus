@@ -1,7 +1,7 @@
 import { NextResponse, NextRequest } from "next/server";
-import { getAuthenticatedUser, canAccessSession } from "@/lib/api-auth";
+import { getAuthenticatedUser } from "@/lib/api-auth";
+import { resolveEffectiveSession } from "@/lib/session-resolver";
 import { AttendanceService } from "@/modules/whatsapp/attendance.service";
-import { prisma } from "@/lib/prisma";
 
 export async function GET(
     request: NextRequest,
@@ -14,12 +14,13 @@ export async function GET(
             return NextResponse.json({ status: false, message: "Unauthorized" }, { status: 401 });
         }
 
-        const canAccess = await canAccessSession(user.id, user.role, sessionId);
-        if (!canAccess) {
-            return NextResponse.json({ status: false, message: "Forbidden" }, { status: 403 });
+        const resolved = await resolveEffectiveSession(sessionId, user.id, user.role, false);
+        if (!resolved) {
+            return NextResponse.json({ status: false, message: "Forbidden or session not found" }, { status: 403 });
         }
 
-        const attendancesMap = await AttendanceService.getAttendancesMap(sessionId);
+        const effectiveSessionId = resolved.sessionId;
+        const attendancesMap = await AttendanceService.getAttendancesMap(effectiveSessionId);
         const attendantConfig = await AttendanceService.getAttendantConfig(user.id);
         const allowedTags = attendantConfig?.allowedTags || [];
 
